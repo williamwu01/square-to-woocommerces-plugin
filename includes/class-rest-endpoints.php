@@ -153,8 +153,9 @@ class Shar_Booking_REST_Endpoints {
 		$opts        = get_option( 'shar_booking_settings', [] );
 		$location_id = $opts['location_id'] ?? '';
 		$api         = new Shar_Booking_Square_API();
+		$sq_client   = $api->get_client();
 
-		// ── 1. Calculate total in cents ───────────────────────────────────────
+		// ── 1. Calculate totals ───────────────────────────────────────────────
 		$total_cents = 0;
 		$item_names  = [];
 		foreach ( $services_raw as $svc ) {
@@ -169,12 +170,39 @@ class Shar_Booking_REST_Endpoints {
 		$charge_cents  = $deposit_percent >= 100 ? $total_cents : (int) round( $total_cents * $deposit_percent / 100 );
 		$balance_cents = $total_cents - $charge_cents;
 
+		$services_for_booking = array_map( function ( $svc ) {
+			return [
+				'variation_id'   => sanitize_text_field( $svc['variation_id'] ?? '' ),
+				'team_member_id' => sanitize_text_field( $svc['team_member_id'] ?? '' ),
+				'duration'       => (int) ( $svc['duration'] ?? 60 ),
+			];
+		}, $services_raw );
+
+		// ── 2. Create Square customer ─────────────────────────────────────────
+		$customer_id = $api->upsert_customer( $first_name, $last_name, $email, $phone );
+
+		// ── 3. Create Square booking FIRST (before charging) ─────────────────
+		$booking_error = null;
+		$booking_id    = $api->create_booking( [
+			'services'      => $services_for_booking,
+			'start_at'      => $start_at,
+			'customer_id'   => $customer_id,
+			'customer_note' => $deposit_percent < 100
+				? sprintf( 'Deposit paid online: $%.2f (%d%%). Balance due in person: $%.2f.', $charge_cents / 100, $deposit_percent, $balance_cents / 100 )
+				: 'Booked & paid online.',
+		], $booking_error );
+
+		if ( ! $booking_id ) {
+			return new WP_REST_Response( [
+				'error' => 'Could not secure your appointment slot — it may have just been taken. Please try a different time. (' . ( $booking_error ?: 'unknown error' ) . ')',
+			], 200 );
+		}
+		// ── 4. Charge card (booking exists — safe to charge) ─────────────────
 		$note = implode( ' + ', $item_names ) . ' — ' . gmdate( 'D M j, Y', strtotime( $start_at ) );
 		if ( $deposit_percent < 100 ) {
 			$note .= sprintf( ' (%d%% deposit)', $deposit_percent );
 		}
 
-		// ── 2. Charge via Square Payments API ─────────────────────────────────
 		$money = new \Square\Models\Money();
 		$money->setAmount( $charge_cents );
 		$money->setCurrency( get_woocommerce_currency() ?: 'USD' );
@@ -185,10 +213,13 @@ class Shar_Booking_REST_Endpoints {
 		$payment_body->setNote( $note );
 		$payment_body->setBuyerEmailAddress( $email );
 
-		$square_client = $api->get_client();
-		$pay_response  = $square_client->getPaymentsApi()->createPayment( $payment_body );
+		$pay_response = $sq_client->getPaymentsApi()->createPayment( $payment_body );
 
 		if ( ! $pay_response->isSuccess() ) {
+			// Payment failed — cancel the booking so the slot is freed.
+			$cancel_req = new \Square\Models\CancelBookingRequest();
+			$sq_client->getBookingsApi()->cancelBooking( $booking_id, $cancel_req );
+
 			$errors = $pay_response->getErrors();
 			$msg    = $errors ? $errors[0]->getDetail() : 'Payment failed.';
 			return new WP_REST_Response( [ 'error' => $msg ], 200 );
@@ -196,7 +227,7 @@ class Shar_Booking_REST_Endpoints {
 
 		$payment_id = $pay_response->getResult()->getPayment()->getId();
 
-		// ── 3. Create WooCommerce order (for records) ─────────────────────────
+		// ── 5. Create WooCommerce order (for records) ─────────────────────────
 		$order = wc_create_order();
 		foreach ( $services_raw as $svc ) {
 			$fee = new WC_Order_Item_Fee();
@@ -210,9 +241,11 @@ class Shar_Booking_REST_Endpoints {
 		$order->set_address( $address, 'billing' );
 		$order->update_meta_data( '_shar_booking_start_at', $start_at );
 		$order->update_meta_data( '_shar_square_payment_id', $payment_id );
+		$order->update_meta_data( '_shar_square_booking_id', $booking_id );
 		$order->update_meta_data( '_shar_deposit_percent', $deposit_percent );
 		$order->update_meta_data( '_shar_deposit_cents', $charge_cents );
 		$order->update_meta_data( '_shar_balance_cents', $balance_cents );
+		$order->update_meta_data( '_shar_booking_services', wp_json_encode( $services_for_booking ) );
 
 		if ( $deposit_percent < 100 ) {
 			$order->add_order_note( sprintf(
@@ -222,39 +255,115 @@ class Shar_Booking_REST_Endpoints {
 				number_format( $balance_cents / 100, 2 )
 			) );
 		}
-
-		$services_for_booking = array_map( function ( $svc ) {
-			return [
-				'variation_id'   => sanitize_text_field( $svc['variation_id'] ?? '' ),
-				'team_member_id' => sanitize_text_field( $svc['team_member_id'] ?? '' ),
-				'duration'       => (int) ( $svc['duration'] ?? 60 ),
-			];
-		}, $services_raw );
-
-		$order->update_meta_data( '_shar_booking_services', wp_json_encode( $services_for_booking ) );
+		$order->add_order_note( 'Square booking created: ' . $booking_id );
 		$order->calculate_totals();
 		$order->payment_complete( $payment_id );
 		$order->save();
 
-		// ── 4. Create Square booking ──────────────────────────────────────────
-		$customer_id   = $api->upsert_customer( $first_name, $last_name, $email, $phone );
-		$booking_error = null;
-		$booking_id    = $api->create_booking( [
-			'services'      => $services_for_booking,
-			'start_at'      => $start_at,
-			'customer_id'   => $customer_id,
-			'customer_note' => 'Booked & paid online. Order #' . $order->get_id(),
-		], $booking_error );
+		// ── 5. Create Square Invoice for remaining balance ───────────────────
+		$invoice_id  = null;
+		$invoice_url = null;
+		if ( $balance_cents > 0 && $customer_id ) {
+			try {
+				$invoice_id  = null;
+				$invoice_url = null;
+				$opts2       = get_option( 'shar_booking_settings', [] );
+				$loc_id      = $opts2['location_id'] ?? $location_id;
+				$sq_client   = $api->get_client();
 
-		if ( $booking_id ) {
-			$order->update_meta_data( '_shar_square_booking_id', $booking_id );
-			$order->add_order_note( 'Square booking created: ' . $booking_id );
-		} else {
-			$order->add_order_note( 'WARNING: Square booking creation failed — ' . ( $booking_error ?: 'unknown error' ) . '. Payment was taken. Please create appointment manually in Square.' );
+				// Build a Square Order for the balance amount.
+				$line_items = [];
+				foreach ( $services_raw as $svc ) {
+					$svc_price_cents = (int) round( (float) ( $svc['price'] ?? 0 ) * 100 );
+					$balance_item_cents = (int) round( $svc_price_cents * ( 100 - $deposit_percent ) / 100 );
+					if ( $balance_item_cents <= 0 ) continue;
+					$li = new \Square\Models\OrderLineItem( '1' );
+					$li->setName( sanitize_text_field( $svc['name'] ?? 'Service' ) . ' (balance due)' );
+					$base = new \Square\Models\Money();
+					$base->setAmount( $balance_item_cents );
+					$base->setCurrency( get_woocommerce_currency() ?: 'USD' );
+					$li->setBasePriceMoney( $base );
+					$line_items[] = $li;
+				}
+
+				if ( ! empty( $line_items ) ) {
+					$sq_order = new \Square\Models\Order( $loc_id );
+					$sq_order->setLineItems( $line_items );
+					$sq_order->setCustomerId( $customer_id );
+					$order_req  = new \Square\Models\CreateOrderRequest();
+					$order_req->setOrder( $sq_order );
+					$order_req->setIdempotencyKey( wp_generate_uuid4() );
+					$order_res  = $sq_client->getOrdersApi()->createOrder( $order_req );
+
+					if ( $order_res->isSuccess() ) {
+						$sq_order_id = $order_res->getResult()->getOrder()->getId();
+
+						// Due date = appointment date.
+						try {
+							$appt_dt  = new DateTime( $start_at );
+							$due_date = $appt_dt->format( 'Y-m-d' );
+						} catch ( Exception $e ) {
+							$due_date = gmdate( 'Y-m-d', strtotime( $start_at ) );
+						}
+
+						$payment_req = new \Square\Models\InvoicePaymentRequest();
+						$payment_req->setRequestType( \Square\Models\InvoiceRequestType::BALANCE );
+						$payment_req->setDueDate( $due_date );
+						$payment_req->setAutomaticPaymentSource( \Square\Models\InvoiceAutomaticPaymentSource::NONE );
+
+						$invoice = new \Square\Models\Invoice();
+						$invoice->setLocationId( $loc_id );
+						$invoice->setOrderId( $sq_order_id );
+						$invoice->setPaymentRequests( [ $payment_req ] );
+						$invoice->setDeliveryMethod( \Square\Models\InvoiceDeliveryMethod::EMAIL );
+						$invoice->setTitle( implode( ' + ', $item_names ) . ' — Balance Due' );
+						$recipient = new \Square\Models\InvoiceRecipient();
+						$recipient->setCustomerId( $customer_id );
+						$invoice->setPrimaryRecipient( $recipient );
+						$accepted = new \Square\Models\InvoiceAcceptedPaymentMethods();
+						$accepted->setCard( true );
+						$accepted->setSquareGiftCard( false );
+						$accepted->setBankAccount( false );
+						$invoice->setAcceptedPaymentMethods( $accepted );
+
+						$inv_req = new \Square\Models\CreateInvoiceRequest( $invoice );
+						$inv_req->setIdempotencyKey( wp_generate_uuid4() );
+						$inv_res = $sq_client->getInvoicesApi()->createInvoice( $inv_req );
+
+						if ( $inv_res->isSuccess() ) {
+							$created_invoice = $inv_res->getResult()->getInvoice();
+							$invoice_id      = $created_invoice->getId();
+							$invoice_version = $created_invoice->getVersion();
+
+							// Publish so Square emails it to the client.
+							$pub_req = new \Square\Models\PublishInvoiceRequest( $invoice_version );
+							$pub_req->setIdempotencyKey( wp_generate_uuid4() );
+							$pub_res = $sq_client->getInvoicesApi()->publishInvoice( $invoice_id, $pub_req );
+
+							if ( $pub_res->isSuccess() ) {
+								$invoice_url = $pub_res->getResult()->getInvoice()->getPublicUrl();
+								$order->update_meta_data( '_shar_square_invoice_id', $invoice_id );
+								$order->add_order_note( sprintf( 'Square invoice created for balance $%s: %s', number_format( $balance_cents / 100, 2 ), $invoice_url ?: $invoice_id ) );
+							} else {
+								$inv_errors = $pub_res->getErrors();
+								error_log( 'Shar Booking: invoice publish failed — ' . ( $inv_errors ? $inv_errors[0]->getDetail() : 'unknown' ) );
+							}
+						} else {
+							$inv_errors = $inv_res->getErrors();
+							error_log( 'Shar Booking: invoice create failed — ' . ( $inv_errors ? $inv_errors[0]->getDetail() : 'unknown' ) );
+						}
+					} else {
+						$ord_errors = $order_res->getErrors();
+						error_log( 'Shar Booking: Square order for invoice failed — ' . ( $ord_errors ? $ord_errors[0]->getDetail() : 'unknown' ) );
+					}
+				}
+				$order->save();
+			} catch ( \Throwable $e ) {
+				error_log( 'Shar Booking: invoice creation exception — ' . $e->getMessage() );
+			}
 		}
-		$order->save();
 
-		// ── 5. Send booking confirmation email ───────────────────────────────
+		// ── 6. Send booking confirmation email ───────────────────────────────
 		try {
 			self::send_confirmation_email( [
 				'email'            => $email,
