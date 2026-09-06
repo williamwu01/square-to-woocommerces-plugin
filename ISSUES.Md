@@ -106,7 +106,7 @@ Check items off as you fix them: `- [ ]` → `- [x]`
   `includes/class-rest-endpoints.php:264` uses `get_option('timezone_string') ?: 'UTC'` — empty on sites configured with a UTC *offset* instead of a named city, silently showing the wrong appointment time in the customer's confirmation email. Separately, `includes/class-wc-hooks.php:47` does `new DateTime($start_at)` with **no timezone conversion at all** in the order meta box, so admin and customer can see different times for the same appointment. (The rest of the plugin correctly uses `wp_timezone_string()`, e.g. `class-square-api.php:40`.)
   **Fix:** Use `wp_timezone_string()` consistently everywhere a stored UTC instant is displayed.
 
-- [ ] **21. `cal_days_in_month()` requires the PHP `calendar` extension, and isn't guarded**
+- [x] **21. `cal_days_in_month()` requires the PHP `calendar` extension, and isn't guarded**
   `includes/class-rest-endpoints.php:67`, inside `get_month_availability()` with no try/catch — if the extension isn't installed, the route 500s. `booking.js:297-303` swallows the failure silently, so the whole calendar just renders every date greyed out with no visible error.
   **Fix:** Replace with `(int) date('t', mktime(0,0,0,$month,1,$year))` (no extension needed), or wrap in try/catch either way.
 

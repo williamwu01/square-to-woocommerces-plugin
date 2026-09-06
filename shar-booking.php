@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Shar Booking
  * Description: Square Appointments booking flow for Shar Hair Salon.
- * Version: 1.0.0
+ * Version: 1.2.0
  * Requires Plugins: woocommerce, woocommerce-square
  */
 

@@ -63,8 +63,12 @@ class Shar_Booking_REST_Endpoints {
 		}
 
 		// Build date range for the full month.
-		$first_day = sprintf( '%04d-%02d-01', $year, $month );
-		$last_day  = sprintf( '%04d-%02d-%02d', $year, $month, cal_days_in_month( CAL_GREGORIAN, $month, $year ) );
+		// Note: intentionally avoids cal_days_in_month() — it requires the PHP
+		// `calendar` extension, which isn't always enabled (e.g. MAMP), and
+		// used to silently 500 this whole route, greying out every date.
+		$days_in_month = (int) date( 't', mktime( 0, 0, 0, $month, 1, $year ) );
+		$first_day     = sprintf( '%04d-%02d-01', $year, $month );
+		$last_day      = sprintf( '%04d-%02d-%02d', $year, $month, $days_in_month );
 
 		$api    = new Shar_Booking_Square_API();
 		$result = $api->get_availability( $ids, $first_day, $last_day );
