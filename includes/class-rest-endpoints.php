@@ -70,6 +70,17 @@ class Shar_Booking_REST_Endpoints {
 		$first_day     = sprintf( '%04d-%02d-01', $year, $month );
 		$last_day      = sprintf( '%04d-%02d-%02d', $year, $month, $days_in_month );
 
+		// For the current month, day 1 is already in the past — Square's
+		// SearchAvailability rejects the whole range (not just the stale part)
+		// if start_at is in the past, so clamp the start to today.
+		$today = wp_date( 'Y-m-d' );
+		if ( $first_day < $today ) {
+			$first_day = $today;
+		}
+		if ( $last_day < $first_day ) {
+			return new WP_REST_Response( [ 'available_dates' => [], 'error' => null ], 200 );
+		}
+
 		$api    = new Shar_Booking_Square_API();
 		$result = $api->get_availability( $ids, $first_day, $last_day );
 
